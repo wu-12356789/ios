@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forever/ios_reminders.dart';
+import 'package:forever/models.dart';
 import 'package:forever/reminders.dart';
 
 void main() {
@@ -12,23 +13,40 @@ void main() {
   );
   const timezoneChannel = MethodChannel('flutter_timezone');
   final calls = <MethodCall>[];
+  final pending = <int, Map<String, dynamic>>{};
+  bool? initializationResult;
+  var authorized = true;
+  var grantOnRequest = true;
   setUp(() {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     IOSFlutterLocalNotificationsPlugin.registerWith();
     calls.clear();
+    pending.clear();
+    // flutter_local_notifications 22.3.1 returns NO on iOS for deferred prompts.
+    initializationResult = false;
+    authorized = true;
+    grantOnRequest = true;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(notificationChannel, (call) async {
           calls.add(call);
+          if (call.method == 'zonedSchedule') {
+            final args = call.arguments as Map;
+            pending[args['id'] as int] = Map<String, dynamic>.from(args);
+            return null;
+          }
+          if (call.method == 'requestPermissions') {
+            authorized = grantOnRequest;
+            return authorized;
+          }
           return switch (call.method) {
-            'initialize' ||
-            'requestPermissions' ||
+            'initialize' => initializationResult,
             'openAppNotificationSettings' => true,
             'checkPermissions' => {
-              'isEnabled': true,
-              'isAlertEnabled': true,
-              'isSoundEnabled': true,
+              'isEnabled': authorized,
+              'isAlertEnabled': authorized,
+              'isSoundEnabled': authorized,
             },
-            'pendingNotificationRequests' => <Map<String, dynamic>>[],
+            'pendingNotificationRequests' => pending.values.toList(),
             _ => null,
           };
         });
@@ -45,6 +63,83 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(timezoneChannel, null);
   });
+
+  test(
+    'deferred iOS permission reaches the prompt and verifies all 36 reminders',
+    () async {
+      authorized = false;
+      final now = DateTime.now();
+      final coordinator = ReminderCoordinator(
+        gateway: IosReminderGateway(),
+        clock: () => now,
+      );
+      final tasks = List.generate(
+        36,
+        (i) => Task(
+          id: 'task-$i',
+          title: 'Task $i',
+          reminders: [60],
+          due: now.add(Duration(hours: i + 2)),
+        ),
+      );
+      await coordinator.sync(tasks, []);
+      expect(coordinator.planned, hasLength(36));
+      expect(coordinator.error, isNull);
+      expect(coordinator.permission, ReminderPermission.disabled);
+      expect(calls.any((c) => c.method == 'requestPermissions'), isFalse);
+      expect(pending, isEmpty);
+
+      await coordinator.sync(tasks, [], requestPermission: true);
+      expect(coordinator.error, isNull);
+      expect(coordinator.permission, ReminderPermission.enabled);
+      expect(coordinator.scheduledCount, 36);
+      final request = calls.singleWhere(
+        (c) => c.method == 'requestPermissions',
+      );
+      expect(request.arguments['alert'], true);
+      expect(request.arguments['sound'], true);
+      await coordinator.sync(tasks, []);
+      expect(calls.where((c) => c.method == 'initialize'), hasLength(1));
+      expect(calls.where((c) => c.method == 'zonedSchedule'), hasLength(36));
+    },
+  );
+
+  test(
+    'denying iOS permission keeps tasks without scheduling alerts',
+    () async {
+      authorized = false;
+      grantOnRequest = false;
+      final coordinator = ReminderCoordinator(gateway: IosReminderGateway());
+      await coordinator.sync(
+        [
+          Task(
+            id: 'one',
+            title: 'Test',
+            due: DateTime.now().add(const Duration(days: 2)),
+          ),
+        ],
+        [],
+        requestPermission: true,
+      );
+      expect(coordinator.error, isNull);
+      expect(coordinator.permission, ReminderPermission.disabled);
+      expect(coordinator.scheduledCount, 0);
+      expect(coordinator.planned, isNotEmpty);
+      expect(pending, isEmpty);
+    },
+  );
+
+  test(
+    'missing initialization result is retried instead of being cached',
+    () async {
+      initializationResult = null;
+      final gateway = IosReminderGateway();
+      await expectLater(gateway.initialize(), throwsStateError);
+      initializationResult = true;
+      await gateway.initialize();
+      expect(calls.where((c) => c.method == 'initialize'), hasLength(2));
+    },
+  );
 
   test(
     'iOS adapter defers permission and schedules a one-shot request in device time zone',

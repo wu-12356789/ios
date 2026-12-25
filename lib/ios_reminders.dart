@@ -38,8 +38,12 @@ class IosReminderGateway implements ReminderGateway {
           ),
         ),
       );
-      if (result != true)
-        throw StateError('Notification initialization failed');
+      // With all permission prompts deferred, flutter_local_notifications
+      // 22.3.1 returns false on iOS even after successful initialization.
+      // Read actual authorization separately through checkPermissions().
+      if (result == null) {
+        throw StateError('Missing notification initialization response');
+      }
       _initialized = true;
     }
     // Re-read when the application resumes after the device time zone changes.
